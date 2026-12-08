@@ -26,6 +26,7 @@ let
     services.portical = {
       enable = true;
       root = "http://192.168.1.1:5000/rootDesc.xml";
+      pinholeRoot = "http://[2001:db8::1]:5000/rootDesc.xml";
       sources = [
         "systemd"
         "docker"
@@ -45,6 +46,10 @@ let
         "19133:19132/udp"
         "published"
       ];
+      portical.pinhole = [
+        "8443:8443/tcp"
+        "published"
+      ];
     };
   };
   inherit (system.config) systemd networking;
@@ -53,7 +58,13 @@ let
   refused =
     config:
     let
-      evaluated = (pkgs.nixos { imports = [ base config ]; }).config;
+      evaluated =
+        (pkgs.nixos {
+          imports = [
+            base
+            config
+          ];
+        }).config;
       attempt = builtins.tryEval (
         builtins.deepSeq (map (unit: unit.text) (lib.attrValues evaluated.systemd.units)) (
           lib.any (assertion: !assertion.assertion) evaluated.assertions
@@ -69,12 +80,21 @@ let
     };
   };
 
+  pinholing = pinhole: {
+    systemd.services.game = {
+      serviceConfig.ExecStart = "${pkgs.coreutils}/bin/sleep infinity";
+      portical.pinhole = pinhole;
+    };
+  };
+
   # Each must be refused when evaluated, not later by Portical at run time.
   refusals = {
     "port 0" = forwarding [ "0" ];
     "port 70000" = forwarding [ "70000/tcp" ];
     "internal port 65536" = forwarding [ "80:65536" ];
     "a word" = forwarding [ "http" ];
+    "a pinhole that changes the port" = pinholing [ "9999:8888" ];
+    "a pinhole on port 0" = pinholing [ "0" ];
     "the docker source without a docker group" = {
       services.portical = {
         enable = true;
@@ -86,6 +106,11 @@ let
     "ports 1 and 65535" = forwarding [
       "1"
       "65535:1/udp"
+    ];
+    "pinholes that keep the port" = pinholing [
+      "8888"
+      "8888:8888/tcp"
+      "published"
     ];
     "the docker source with a docker group" = {
       users.groups.docker = { };
@@ -99,7 +124,9 @@ let
     lib.attrNames (lib.filterAttrs (_: config: !refused config) refusals)
     ++ lib.attrNames (lib.filterAttrs (_: refused) accepted);
 in
-assert lib.assertMsg (wrong == [ ]) "module-check: wrongly accepted or refused: ${lib.concatStringsSep ", " wrong}";
+assert lib.assertMsg (
+  wrong == [ ]
+) "module-check: wrongly accepted or refused: ${lib.concatStringsSep ", " wrong}";
 pkgs.runCommand "portical-module-check"
   {
     minecraft = systemd.units."minecraft.service".text;
@@ -116,8 +143,12 @@ pkgs.runCommand "portical-module-check"
     # In [Unit], before [Service] starts.
     sed '/^\[Service\]/q' <<<"$minecraft" | grep -q X-Portical-Forward || fail "not in [Unit]"
 
+    grep -qx 'X-Portical-Pinhole=8443:8443/tcp' <<<"$minecraft" || fail "minecraft.service has no pinhole 8443"
+    grep -qx 'X-Portical-Pinhole=published' <<<"$minecraft" || fail "minecraft.service has no published pinhole"
+
     grep -qF -- '"--source" "systemd,docker"' <<<"$portical" || fail "sources not passed"
     grep -qF -- '"--root" "http://192.168.1.1:5000/rootDesc.xml"' <<<"$portical" || fail "root not passed"
+    grep -qF -- '"--pinhole-root" "http://[2001:db8::1]:5000/rootDesc.xml"' <<<"$portical" || fail "pinhole root not passed"
     grep -qF -- '"--docker-socket" "/run/docker.sock"' <<<"$portical" || fail "docker socket not passed"
     # Escaped for systemd, which would otherwise expand %n and $HOME.
     grep -qF -- '"--label" "a%%nb$$HOME"' <<<"$portical" || fail "extraArgs not escaped for systemd"
@@ -126,6 +157,7 @@ pkgs.runCommand "portical-module-check"
 
     # openFirewall: the internal ports, both protocols for a bare port.
     [[ " $tcp " == *" 25565 "* ]] || fail "25565/tcp not opened: $tcp"
+    [[ " $tcp " == *" 8443 "* ]] || fail "8443/tcp not opened for its pinhole: $tcp"
     [[ " $udp " == *" 25565 "* && " $udp " == *" 19132 "* ]] || fail "udp not opened: $udp"
     [[ " $udp " != *" 19133 "* ]] || fail "opened the external port 19133"
 

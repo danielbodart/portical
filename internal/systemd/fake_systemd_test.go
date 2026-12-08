@@ -210,6 +210,7 @@ type fakeSockets struct {
 	mu        sync.Mutex
 	listeners []sockdiag.Listener
 	asked     int
+	err       error
 }
 
 func (s *fakeSockets) Set(listeners []sockdiag.Listener) {
@@ -222,7 +223,7 @@ func (s *fakeSockets) Listening(ctx context.Context) ([]sockdiag.Listener, error
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.asked++
-	return s.listeners, nil
+	return s.listeners, s.err
 }
 
 func (s *fakeSockets) Asked() int {

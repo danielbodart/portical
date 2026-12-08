@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/danielbodart/gokit/httpx"
 	"github.com/danielbodart/portical/internal/model"
@@ -63,6 +64,10 @@ type Quirks struct {
 	// replacing it, as several firmwares do. Rewriting a mapping with the
 	// target it already has is still allowed.
 	RefuseToMove bool
+	// Offer WANIPv6FirewallControl, with miniupnpd's rules: a pinhole only for
+	// the address that asks, and never below port 1024. Off, as on a router
+	// that has no such service.
+	Pinholes bool
 }
 
 var faults = map[int]string{
@@ -70,6 +75,7 @@ var faults = map[int]string{
 	402: "Invalid Args",
 	501: "Action Failed",
 	606: "Action not authorized",
+	701: "PinholeSpaceExhausted",
 	713: "SpecifiedArrayIndexInvalid",
 	714: "NoSuchEntryInArray",
 	718: "ConflictInMappingEntry",
@@ -87,11 +93,16 @@ type Gateway struct {
 	mappings   []model.Mapping
 	actions    []string
 	externalIP string
+	uptime     time.Duration
+	pinholes   []Pinhole
+	lastID     int
+	// Pinholes Flush took away that the gateway still believes in.
+	ghosts []Pinhole
 }
 
 // NewGateway is a router with the given misbehaviours and an empty table.
 func NewGateway(quirks Quirks) *Gateway {
-	return &Gateway{quirks: quirks, externalIP: "81.2.69.142"}
+	return &Gateway{quirks: quirks, externalIP: "81.2.69.142", uptime: time.Hour}
 }
 
 // ServeHTTP is the gateway as seen from HostAddress.
@@ -173,8 +184,12 @@ func (g *Gateway) SetExternalIP(address string) {
 func (g *Gateway) serve(w http.ResponseWriter, r *http.Request, requester string) {
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/rootDesc.xml":
-		reply(w, http.StatusOK, description)
-	case r.Method == http.MethodPost && r.URL.Path == "/ctl/IPConn":
+		found := description
+		if g.quirks.Pinholes {
+			found = strings.Replace(found, "</serviceList>", pinholeService+"</serviceList>", 1)
+		}
+		reply(w, http.StatusOK, found)
+	case r.Method == http.MethodPost && (r.URL.Path == "/ctl/IPConn" || g.quirks.Pinholes && r.URL.Path == "/ctl/IP6FCtl"):
 		body, _ := io.ReadAll(r.Body)
 		status, response := g.soap(string(body), requester)
 		reply(w, status, response)
@@ -209,6 +224,15 @@ func (g *Gateway) soap(body, requester string) (int, string) {
 		return g.remove(field)
 	case "GetExternalIPAddress":
 		return http.StatusOK, envelope("GetExternalIPAddressResponse", "NewExternalIPAddress", g.externalIP)
+	case "GetStatusInfo":
+		return http.StatusOK, envelope("GetStatusInfoResponse", "NewConnectionStatus", "Connected",
+			"NewLastConnectionError", "ERROR_NONE", "NewUptime", strconv.Itoa(int(g.uptime/time.Second)))
+	case "GetFirewallStatus":
+		return http.StatusOK, envelope("GetFirewallStatusResponse", "FirewallEnabled", "1", "InboundPinholeAllowed", "1")
+	case "AddPinhole":
+		return g.addPinhole(field, requester)
+	case "DeletePinhole":
+		return g.deletePinhole(field, requester)
 	default:
 		return fault(401)
 	}
@@ -348,6 +372,7 @@ const description = `<?xml version="1.0"?>
   <device>
     <deviceType>urn:schemas-upnp-org:device:InternetGatewayDevice:1</deviceType>
     <friendlyName>Fake Router</friendlyName>
+    <UDN>` + UDN + `</UDN>
     <deviceList><device>
       <deviceType>urn:schemas-upnp-org:device:WANDevice:1</deviceType>
       <deviceList><device>

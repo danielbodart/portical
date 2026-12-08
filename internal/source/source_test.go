@@ -182,3 +182,25 @@ func TestCombineEndsWhenAnyStreamEndsSoTheDaemonReopensThemAll(t *testing.T) {
 		t.Error("the other stream was left open")
 	}
 }
+
+func TestCombineKeepsEverySourcesPinholesAndWhatWasWrongWithThem(t *testing.T) {
+	pinhole := func(owner string) model.DesiredPinhole {
+		return model.DesiredPinhole{Port: 25565, Protocol: model.TCP, Owner: owner}
+	}
+	docker, systemd := fakes.NewSource(), fakes.NewSource()
+	docker.Want(source.Desired{Pinholes: []model.DesiredPinhole{pinhole("nginx")}, Errors: []string{"nginx: wrong"}})
+	unknown := errors.New("no sockets")
+	systemd.Want(source.Desired{Pinholes: []model.DesiredPinhole{pinhole("mc.service")}, PinholesUnknown: unknown})
+
+	got := desired(t, combine(t, docker, systemd))
+	// Both, though they name one port: they share the pinhole.
+	if want := []model.DesiredPinhole{pinhole("nginx"), pinhole("mc.service")}; !reflect.DeepEqual(got.Pinholes, want) {
+		t.Errorf("got %+v", got.Pinholes)
+	}
+	if !reflect.DeepEqual(got.Errors, []string{"nginx: wrong"}) || len(got.Warnings) != 0 {
+		t.Errorf("got errors %q, warnings %q", got.Errors, got.Warnings)
+	}
+	if !errors.Is(got.PinholesUnknown, unknown) {
+		t.Errorf("got %v", got.PinholesUnknown)
+	}
+}

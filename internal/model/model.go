@@ -10,6 +10,7 @@ package model
 
 import (
 	"fmt"
+	"net/netip"
 	"strings"
 )
 
@@ -128,4 +129,33 @@ type DesiredForward struct {
 	// "replace", and replacing a working rule on every pass is exactly the
 	// churn issue #6 reports.
 	InternalClient string
+}
+
+// DesiredPinhole is a port that should be open through the gateway's IPv6
+// firewall, resolved against whatever asked for it.
+//
+// Not a DesiredForward: nothing is rewritten, so there is one port rather
+// than two, and the address is the service's own rather than one the gateway
+// shares out, so two hosts never compete for a port.
+type DesiredPinhole struct {
+	Port     int
+	Protocol Protocol
+	// Who asked, as for a DesiredForward.
+	Owner string
+	// The one address the service is bound to. The zero Addr is every stable
+	// public address of the place.
+	Address netip.Addr
+	Place   Place
+}
+
+// Place is the network a pinhole is asked for from: a gateway opens one only
+// for the address that asks. The zero Place is this host.
+type Place struct {
+	// The container's name, for one with its own address on the LAN.
+	Container string
+	// Docker's id for the container's attachment to the network, so that a
+	// container that started again can be told from one that kept running.
+	Endpoint string
+	// The container's address on that network, which names the interface.
+	Address string
 }

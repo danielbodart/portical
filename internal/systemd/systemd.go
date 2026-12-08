@@ -12,6 +12,7 @@ package systemd
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -26,6 +27,9 @@ import (
 // ForwardKey is the unit file key a forward is declared with, the
 // counterpart of the container label.
 const ForwardKey = "X-Portical-Forward"
+
+// PinholeKey is the unit file key a pinhole is declared with.
+const PinholeKey = "X-Portical-Pinhole"
 
 // Unit is a running unit, and where its configuration came from.
 type Unit struct {
@@ -73,6 +77,8 @@ type Bus interface {
 type Options struct {
 	// The unit file key; ForwardKey when empty.
 	Key string
+	// The unit file key for pinholes; PinholeKey when empty.
+	PinholeKey string
 	// This host's address on the LAN, where every unit's forward points.
 	HostAddress string
 }
@@ -114,6 +120,9 @@ func NewSource(bus Bus, sockets sockdiag.Lister, files fs.FS, ephemeral func() (
 	if options.Key == "" {
 		options.Key = ForwardKey
 	}
+	if options.PinholeKey == "" {
+		options.PinholeKey = PinholeKey
+	}
 	return &Source{
 		bus:       bus,
 		sockets:   sockets,
@@ -130,9 +139,10 @@ type wanted struct {
 	unit      Unit
 	rules     []model.Rule
 	published bool
+	pinholes  rules.Terms
 }
 
-// Desired is every forward the running units declare.
+// Desired is every forward and pinhole the running units declare.
 func (s *Source) Desired(ctx context.Context) (source.Desired, error) {
 	var desired source.Desired
 
@@ -142,7 +152,7 @@ func (s *Source) Desired(ctx context.Context) (source.Desired, error) {
 	}
 
 	var wants []wanted
-	anyPublished := false
+	anyPublished, anyPinholesPublished := false, false
 	for _, unit := range units {
 		files, err := s.read(unit)
 		if err != nil {
@@ -152,7 +162,12 @@ func (s *Source) Desired(ctx context.Context) (source.Desired, error) {
 		for _, warning := range warnings {
 			desired.Warnings = append(desired.Warnings, unit.Name+": "+warning)
 		}
-		if value == "" {
+		holes, problems := declaration(unit.Name, files, s.options.PinholeKey)
+		pinholes := rules.ParsePinholes(holes)
+		for _, problem := range append(problems, pinholes.Errors...) {
+			desired.Errors = append(desired.Errors, unit.Name+": "+problem)
+		}
+		if value == "" && holes == "" {
 			continue
 		}
 
@@ -165,17 +180,29 @@ func (s *Source) Desired(ctx context.Context) (source.Desired, error) {
 			desired.Warnings = append(desired.Warnings, unit.Name+": its unit files have changed since systemd loaded them - "+
 				"forwarding what is on disk now. Run 'systemctl daemon-reload'.")
 		}
-		wants = append(wants, wanted{unit: unit, rules: terms.Rules, published: terms.Published})
+		wants = append(wants, wanted{unit: unit, rules: terms.Rules, published: terms.Published, pinholes: pinholes})
 		anyPublished = anyPublished || terms.Published
+		anyPinholesPublished = anyPinholesPublished || pinholes.Published
 	}
 
 	// The sockets are read once a pass, and only when someone asks for them:
 	// most hosts never use `published`.
 	var open *sockets
-	if anyPublished {
-		open, err = s.listening(ctx, &desired.Warnings)
-		if err != nil {
-			return source.Desired{}, err
+	if anyPublished || anyPinholesPublished {
+		var warnings []string
+		open, err = s.listening(ctx, &warnings)
+		if anyPublished {
+			if err != nil {
+				return source.Desired{}, err
+			}
+			desired.Warnings = append(desired.Warnings, warnings...)
+		}
+		// Only pinholes' trouble, so only they wait for it to pass.
+		if anyPinholesPublished {
+			desired.PinholesUnknown = err
+			if len(warnings) > 0 {
+				desired.PinholesUnknown = errors.New("'published' cannot tell which unit owns a socket")
+			}
 		}
 	}
 
@@ -200,6 +227,11 @@ func (s *Source) Desired(ctx context.Context) (source.Desired, error) {
 		}
 	}
 
+	for _, want := range wants {
+		if desired.PinholesUnknown == nil {
+			desired.PinholesUnknown = s.pinholes(ctx, want, open, &desired)
+		}
+	}
 	return desired, nil
 }
 

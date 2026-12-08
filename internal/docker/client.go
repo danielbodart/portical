@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"github.com/danielbodart/gokit/httpx"
 	"github.com/danielbodart/gokit/logx"
 	"github.com/danielbodart/portical/internal/model"
+	"github.com/danielbodart/portical/internal/pinhole"
 )
 
 // RequestTimeout bounds every Engine API call that is meant to come straight
@@ -37,6 +39,11 @@ type Network struct {
 	Name      string
 	Driver    string
 	IPAddress string
+	// Empty unless the network has IPv6 turned on, and then only the address
+	// Docker gave: one a router advertised is the container's own affair.
+	IPv6Address string
+	// Docker's id for this attachment, new each time the container starts.
+	EndpointID string
 }
 
 // PublishedPort is a port the container publishes on the Docker host.
@@ -44,6 +51,14 @@ type PublishedPort struct {
 	HostPort      int
 	ContainerPort int
 	Protocol      model.Protocol
+}
+
+// PublishedIPv6 is a port the container publishes on the Docker host where
+// IPv6 can reach it: on one public address, or, with a zero Address, on all.
+type PublishedIPv6 struct {
+	HostPort int
+	Protocol model.Protocol
+	Address  netip.Addr
 }
 
 // Container is a running container, as much of it as deciding what to
@@ -54,6 +69,8 @@ type Container struct {
 	Labels    map[string]string
 	Networks  []Network
 	Published []PublishedPort
+
+	PublishedIPv6 []PublishedIPv6
 }
 
 // Event is something that happened to a container.
@@ -94,13 +111,16 @@ func NewClient(transport http.RoundTripper, log logx.Logger) *Client {
 	return &Client{http: &http.Client{Transport: transport}, log: log}
 }
 
-// Containers is every running container carrying label.
-func (c *Client) Containers(ctx context.Context, label string) ([]Container, error) {
+// Containers is every running container carrying any of labels.
+//
+// Chosen here rather than by Docker, whose label filter is for containers
+// carrying all of them.
+func (c *Client) Containers(ctx context.Context, labels ...string) ([]Container, error) {
 	// Networks are fetched whole and joined in memory rather than inspected
 	// per container: a host has a handful of networks and this keeps a pass at
 	// a constant two requests however many containers are labelled.
 	var containers []rawContainer
-	if err := c.getJSON(ctx, "/containers/json", url.Values{"filters": {filters(map[string][]string{"label": {label}})}}, &containers); err != nil {
+	if err := c.getJSON(ctx, "/containers/json", nil, &containers); err != nil {
 		return nil, err
 	}
 	var networks []rawNetwork
@@ -114,24 +134,30 @@ func (c *Client) Containers(ctx context.Context, label string) ([]Container, err
 	}
 	found := make([]Container, 0, len(containers))
 	for _, container := range containers {
+		if !carries(container.Labels, labels) {
+			continue
+		}
 		found = append(found, toContainer(container, drivers))
 	}
 	return found, nil
 }
 
-// Events calls notify for every container carrying label that starts,
-// stops, dies, is killed, paused or unpaused, until ctx is done.
+func carries(held map[string]string, labels []string) bool {
+	return slices.ContainsFunc(labels, func(label string) bool { _, ok := held[label]; return ok })
+}
+
+// Events calls notify for every container carrying any of labels that
+// starts, stops, dies, is killed, paused or unpaused, until ctx is done.
 //
 // Returns nil once ctx is done, and returns early - with the reason, or nil
 // if Docker simply closed it - when the stream drops; reopening it is the
 // caller's business.
-func (c *Client) Events(ctx context.Context, label string, notify func(Event)) error {
+func (c *Client) Events(ctx context.Context, labels []string, notify func(Event)) error {
 	// `destroy` is not listened for: a container that is destroyed has already
 	// died, and reacting twice only means reconciling twice.
 	query := url.Values{"filters": {filters(map[string][]string{
 		"type":  {"container"},
 		"event": {"start", "die", "stop", "kill", "pause", "unpause"},
-		"label": {label},
 	})}}
 	response, err := c.do(ctx, http.MethodGet, "/events", query, nil)
 	if err != nil {
@@ -153,6 +179,10 @@ func (c *Client) Events(ctx context.Context, label string, notify func(Event)) e
 				return nil
 			}
 			return failed(response, err)
+		}
+		// An event's attributes carry the container's labels.
+		if !carries(raw.Actor.Attributes, labels) {
+			continue
 		}
 		notify(Event{Action: raw.Action, Container: cmp.Or(raw.Actor.Attributes["name"], raw.ID, raw.Actor.ID)})
 	}
@@ -358,12 +388,13 @@ type rawContainer struct {
 	Names  []string
 	Labels map[string]string
 	Ports  []struct {
+		IP          string
 		PrivatePort int
 		PublicPort  int
 		Type        string
 	}
 	NetworkSettings struct {
-		Networks map[string]struct{ IPAddress string }
+		Networks map[string]struct{ IPAddress, GlobalIPv6Address, EndpointID string }
 	}
 }
 
@@ -399,6 +430,8 @@ func toContainer(raw rawContainer, drivers map[string]string) Container {
 		Labels:    raw.Labels,
 		Networks:  []Network{},
 		Published: publishedPorts(raw),
+
+		PublishedIPv6: publishedIPv6(raw),
 	}
 	if container.Labels == nil {
 		container.Labels = map[string]string{}
@@ -411,7 +444,10 @@ func toContainer(raw rawContainer, drivers map[string]string) Container {
 		if !ok {
 			driver = "unknown"
 		}
-		container.Networks = append(container.Networks, Network{Name: name, Driver: driver, IPAddress: network.IPAddress})
+		container.Networks = append(container.Networks, Network{
+			Name: name, Driver: driver, IPAddress: network.IPAddress,
+			IPv6Address: network.GlobalIPv6Address, EndpointID: network.EndpointID,
+		})
 	}
 	// In name order, which is the order Docker writes them in, so that what
 	// is said about them does not change from one pass to the next.
@@ -439,6 +475,31 @@ func publishedPorts(raw rawContainer) []PublishedPort {
 		}
 		seen[key] = true
 		found = append(found, PublishedPort{HostPort: port.PublicPort, ContainerPort: port.PrivatePort, Protocol: protocol})
+	}
+	return found
+}
+
+// publishedIPv6 is the ports this container publishes where the internet
+// could reach them over IPv6: on every address, or on a public one. Not those
+// on 0.0.0.0, which takes no IPv6, nor on a private or loopback address.
+func publishedIPv6(raw rawContainer) []PublishedIPv6 {
+	var found []PublishedIPv6
+	for _, port := range raw.Ports {
+		protocol := model.Protocol(port.Type)
+		if port.PublicPort == 0 || !slices.Contains(model.Protocols, protocol) {
+			continue
+		}
+		published := PublishedIPv6{HostPort: port.PublicPort, Protocol: protocol}
+		if port.IP != "" && port.IP != "::" {
+			address, err := netip.ParseAddr(port.IP)
+			if err != nil || !pinhole.Public(address) {
+				continue
+			}
+			published.Address = address
+		}
+		if !slices.Contains(found, published) {
+			found = append(found, published)
+		}
 	}
 	return found
 }

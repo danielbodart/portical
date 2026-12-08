@@ -49,6 +49,35 @@ services:
       - 'portical.upnp.forward=9999:8888'
 ```
 
+### IPv6 pinholes
+
+The label `portical.upnp.pinhole` opens ports in the gateway's IPv6 firewall. Read
+[IPv6 pinholes](../README.md#ipv6-pinholes) first. A container can have both labels.
+
+```yaml
+services:
+  nginx:
+    image: 'nginx:latest'
+    ports:
+      - '8443:443'
+    labels:
+      - 'portical.upnp.pinhole=8443/tcp'
+```
+
+With `bridge` and `host`, the pinhole is for the address of the Docker host:
+
+- Write the port on the host, not the port in the container.
+- Run Portical with host networking. Portical must ask from the host's own address.
+- `published` uses the ports that Docker publishes over IPv6. A port on `0.0.0.0` or
+  on a private address does not count.
+
+With `macvlan` and `ipvlan`, the pinhole is for the address of the container:
+
+- Write the port in the container. `published` is an error here.
+- The container must have a stable public IPv6 address and an IPv6 default route.
+- Portical starts a short-lived helper container in the network of the container. It
+  does this when the container starts, and then every 30 minutes.
+
 ### Network drivers
 
 Port forwarding works differently depending on the network driver:
@@ -167,3 +196,9 @@ case of a container stopping while Portical is running.
 
 Removing it would mean starting a container that claims that address, and an
 address that is free now may not be free later. Portical will not do that.
+
+**A macvlan or ipvlan container's pinhole stays open after the container stops.** The
+gateway accepts a request only from the address of the pinhole, and that address is
+gone. The pinhole ends with its lease, in a maximum of 24 hours. Until then, a new
+device with the same address has that port open. If the container starts again without
+the label, Portical closes the pinhole. Use a shorter `--lease` to decrease this time.

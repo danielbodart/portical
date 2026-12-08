@@ -5,6 +5,7 @@ import (
 	"io"
 	"io/fs"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"github.com/danielbodart/gokit/logx"
 	"github.com/danielbodart/gokit/sockdiag"
 	sd "github.com/danielbodart/gokit/systemd"
+	"github.com/danielbodart/portical/internal/pinhole"
 	"github.com/danielbodart/portical/internal/systemd"
 	"github.com/danielbodart/portical/internal/upnp"
 	"github.com/danielbodart/portical/internal/version"
@@ -53,11 +55,18 @@ type Container struct {
 	Discover func(ctx context.Context) []string
 	// This host's address on the network that reaches host, or "".
 	AddressFacing func(host string) string
+	// How the gateway is reached from one of this network's own addresses,
+	// for pinholes. Named as the gateway's is.
+	PinholeTransport func(source netip.Addr) http.RoundTripper
+	// The number a gateway's UPnP service gives itself when it starts, or "".
+	BootID func(ctx context.Context, location string) string
+	// The interface that has an address, or "".
+	Interface func(address netip.Addr) string
 	// The system bus, from the environment.
 	Bus func(env environ.Env) (systemd.Bus, error)
 	// Listening sockets and their cgroups, for `published` on a unit.
 	Sockets sockdiag.Lister
-	// Unit files, rooted at /.
+	// Unit files, and /proc/net for pinholes, rooted at /.
 	Files fs.FS
 	// The kernel's ephemeral port range, which `published` skips for UDP.
 	Ephemeral func() (low, high int, err error)
@@ -72,6 +81,8 @@ type Container struct {
 	Gateway *http.Client
 	// The Docker Engine API at a socket path.
 	Docker func(socket string) http.RoundTripper
+	// Does pinhole jobs from the network this process is in.
+	Pinholes pinhole.Local
 }
 
 // product is how Portical names itself to the gateway and to Docker, rather
@@ -114,6 +125,15 @@ func (c *Container) Wire() {
 	if c.AddressFacing == nil {
 		c.AddressFacing = func(host string) string { return upnp.AddressFacing(host, upnp.AddressFacingTimeout) }
 	}
+	if c.PinholeTransport == nil {
+		c.PinholeTransport = pinhole.From
+	}
+	if c.BootID == nil {
+		c.BootID = upnp.BootID
+	}
+	if c.Interface == nil {
+		c.Interface = pinhole.InterfaceOf
+	}
 	if c.Bus == nil {
 		c.Bus = systemd.SystemBus
 	}
@@ -148,6 +168,9 @@ func (c *Container) Wire() {
 	c.Docker = func(socket string) http.RoundTripper {
 		return httpx.Decorate(c.DockerTransport(socket), identifying)
 	}
+	c.Pinholes = pinhole.Local{Files: c.Files, Interface: c.Interface, Transport: func(source netip.Addr) http.RoundTripper {
+		return httpx.Decorate(c.PinholeTransport(source), identifying)
+	}}
 }
 
 // interrupts is SIGINT and SIGTERM, caught rather than fatal.

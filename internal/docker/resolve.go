@@ -3,6 +3,7 @@ package docker
 import (
 	"cmp"
 	"fmt"
+	"net/netip"
 	"slices"
 	"strings"
 
@@ -13,6 +14,9 @@ import (
 
 // ForwardLabel is the label a container's forwards are read from.
 const ForwardLabel = "portical.upnp.forward"
+
+// PinholeLabel is the label a container's pinholes are read from.
+const PinholeLabel = "portical.upnp.pinhole"
 
 // NetworkLabel names which network to forward to, for containers attached to
 // several.
@@ -26,6 +30,8 @@ const NetworkLabel = "portical.upnp.network"
 type Options struct {
 	// The label holding the forwards; ForwardLabel when "".
 	Label string
+	// The label holding the pinholes; PinholeLabel when "".
+	PinholeLabel string
 	// The label naming the network; NetworkLabel when "".
 	NetworkLabel string
 	// The Docker host's address on the LAN, as found by talking to the
@@ -39,6 +45,7 @@ type Options struct {
 
 func (o Options) withDefaults() Options {
 	o.Label = cmp.Or(o.Label, ForwardLabel)
+	o.PinholeLabel = cmp.Or(o.PinholeLabel, PinholeLabel)
 	o.NetworkLabel = cmp.Or(o.NetworkLabel, NetworkLabel)
 	return o
 }
@@ -52,12 +59,15 @@ func (o Options) withDefaults() Options {
 // ports, so it is the fallback rather than the choice.
 var preference = []string{"macvlan", "ipvlan", "host", "bridge"}
 
-// Resolve turns running containers into the forwards that ought to exist.
+// Resolve turns running containers into the forwards and pinholes that ought
+// to exist.
 func Resolve(containers []Container, options Options) source.Desired {
 	options = options.withDefaults()
 	var desired source.Desired
 
 	for _, container := range containers {
+		resolvePinholes(container, options, &desired)
+
 		value, ok := container.Labels[options.Label]
 		if !ok || strings.TrimSpace(value) == "" {
 			continue
@@ -193,4 +203,68 @@ func fromPublished(container Container) []model.Rule {
 		found = append(found, model.Rule{ExternalPort: port.HostPort, InternalPort: port.HostPort, Protocol: port.Protocol})
 	}
 	return found
+}
+
+// resolvePinholes adds the pinholes a container's label asks for, on the
+// network its forwards would use.
+//
+// What is wrong is an error, not a warning: whoever wrote the label expects a
+// port to be open, and it is not.
+func resolvePinholes(container Container, options Options, desired *source.Desired) {
+	value := container.Labels[options.PinholeLabel]
+	if strings.TrimSpace(value) == "" {
+		return
+	}
+	wrong := func(problem string) { desired.Errors = append(desired.Errors, container.Name+": "+problem) }
+
+	terms := rules.ParsePinholes(value)
+	for _, problem := range terms.Errors {
+		wrong(problem)
+	}
+	network, warnings, refusal := selectNetwork(container, container.Labels[options.NetworkLabel])
+	if refusal != "" {
+		wrong(refusal)
+		return
+	}
+	// Said once, by whichever label is there to say it.
+	if strings.TrimSpace(container.Labels[options.Label]) == "" {
+		for _, warning := range warnings {
+			desired.Warnings = append(desired.Warnings, container.Name+": "+warning)
+		}
+	}
+
+	var place model.Place
+	if target, _ := describeTarget(network, ""); target.Kind == model.TargetContainer {
+		place = model.Place{
+			Container: container.Name, Endpoint: network.EndpointID,
+			Address: cmp.Or(network.IPAddress, network.IPv6Address),
+		}
+	}
+	add := func(port int, protocol model.Protocol, address netip.Addr) {
+		desired.Pinholes = append(desired.Pinholes, model.DesiredPinhole{
+			Port: port, Protocol: protocol, Owner: container.Name, Address: address, Place: place,
+		})
+	}
+
+	named := map[string]bool{}
+	for _, rule := range terms.Rules {
+		named[rule.Identity()] = true
+		add(rule.InternalPort, rule.Protocol, netip.Addr{})
+	}
+	switch {
+	case !terms.Published:
+	case place != model.Place{}:
+		// Its ports are the host's, and the pinhole would be in front of the
+		// container itself, where they may be something quite different.
+		wrong("'published' means ports on the Docker host, and a pinhole for this container is on its own address - name the ports")
+	case len(container.PublishedIPv6) == 0:
+		wrong("'published' finds no port published over IPv6 - opening nothing for it")
+	default:
+		for _, port := range container.PublishedIPv6 {
+			// What was written down beats what was inferred, as for forwards.
+			if !named[model.Identity(port.Protocol, port.HostPort)] {
+				add(port.HostPort, port.Protocol, port.Address)
+			}
+		}
+	}
 }

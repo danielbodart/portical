@@ -4,6 +4,7 @@ package cli
 
 import (
 	"fmt"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"slices"
@@ -35,8 +36,17 @@ Options:
                           as docker,systemd. Repeatable (default docker)
       --systemd-key KEY   Unit file key to read (default ` + systemd.ForwardKey + `)
   -l, --label LABEL       Container label to read (default ` + docker.ForwardLabel + `)
+      --pinhole-label L   Container label to read pinholes from
+                          (default ` + docker.PinholeLabel + `)
+      --systemd-pinhole-key KEY
+                          Unit file key to read pinholes from
+                          (default ` + systemd.PinholeKey + `)
+      --pinhole-root URL  UPnP root description URL over IPv6, for pinholes.
+                          Found automatically; only set this if that fails.
+                          Not a link-local address.
       --network-label L   Label naming which network to forward to (default ` + docker.NetworkLabel + `)
-      --lease SECONDS     Lease to request; 0 never expires (default ` + seconds(daemon.Defaults.LeaseDuration) + `)
+      --lease SECONDS     Lease to request; 0 never expires, or for a pinhole,
+                          which must, is 24 hours (default ` + seconds(daemon.Defaults.LeaseDuration) + `)
       --renew-within SEC  Renew a mapping expiring within this (default ` + seconds(daemon.Defaults.RenewWithin) + `)
       --docker-socket P   Docker socket (default ` + DefaultDockerSocket + `)
   -n, --dry-run           Report what would change without changing it
@@ -47,12 +57,14 @@ Options:
                           automatically; only set this if detection fails.
       --manage-all        Manage every Portical rule, wherever it points.
                           Only safe with one Portical on the network.
-      --cleanup-on-exit   Remove our mappings on shutdown
+      --cleanup-on-exit   Remove our mappings and pinholes on shutdown
       --version           Show the version and exit
   -h, --help              Show this message
 
 Environment:
   PORTICAL_UPNP_ROOT_URL  Same as --root
+  PORTICAL_PINHOLE_ROOT_URL
+                          Same as --pinhole-root
   PORTICAL_POLL_INTERVAL  Same as --duration
   PORTICAL_SOURCES        Same as --source
   PORTICAL_SYSTEMD_KEY    Same as --systemd-key
@@ -76,19 +88,24 @@ var Sources = []string{"docker", "systemd"}
 //
 // `relay` is not in the usage: it is what Portical runs inside the throwaway
 // container it uses to reach the gateway from a macvlan container's network,
-// and its one argument is the request to make.
+// and its one argument is the request to make. `pinhole` is the same for
+// pinholes, and its argument is the job to do.
 var commands = map[string]int{
-	"run": 0, "poll": 0, "listen": 0, "update": 0, "list": 0, "relay": 1,
+	"run": 0, "poll": 0, "listen": 0, "update": 0, "list": 0, "relay": 1, docker.PinholeCommand: 1,
 }
 
 // Config is a command line, read.
 type Config struct {
 	Command string
-	// What follows the command: only `relay` takes anything.
+	// What follows the command: only `relay` and `pinhole` take anything.
 	Args []string
 	// In the order named, which is also who wins a port both ask for.
 	Sources    []string
 	SystemdKey string
+	// Where pinholes are declared.
+	PinholeLabel, SystemdPinholeKey string
+	// The gateway's root description over IPv6; "" means find it.
+	PinholeRoot string
 	// The gateway's root description; "" means discover it.
 	Root   string
 	Socket string
@@ -118,13 +135,19 @@ func Parse(args []string, env environ.Env) (Config, error) {
 		SystemdKey:   systemd.ForwardKey,
 		Label:        docker.ForwardLabel,
 		NetworkLabel: docker.NetworkLabel,
-		Daemon:       daemon.Defaults,
+		PinholeLabel: docker.PinholeLabel,
+
+		SystemdPinholeKey: systemd.PinholeKey,
+		Daemon:            daemon.Defaults,
 	}
 
 	// A variable set to nothing reads as unset, which is how compose files
 	// and unit files write "not this one" - except PORTICAL_SOURCES, below.
 	if value := env["PORTICAL_UPNP_ROOT_URL"]; value != "" {
 		config.Root = value
+	}
+	if value := env["PORTICAL_PINHOLE_ROOT_URL"]; value != "" {
+		config.PinholeRoot = value
 	}
 	if value := env["DOCKER_SOCKET"]; value != "" {
 		config.Socket = value
@@ -203,6 +226,12 @@ func Parse(args []string, env environ.Env) (Config, error) {
 			config.SystemdKey, err = value()
 		case "-l", "--label":
 			config.Label, err = value()
+		case "--pinhole-label":
+			config.PinholeLabel, err = value()
+		case "--systemd-pinhole-key":
+			config.SystemdPinholeKey, err = value()
+		case "--pinhole-root":
+			config.PinholeRoot, err = value()
 		case "--network-label":
 			config.NetworkLabel, err = value()
 		case "--lease":
@@ -290,6 +319,12 @@ func Parse(args []string, env environ.Env) (Config, error) {
 		}
 	}
 
+	if config.PinholeRoot != "" {
+		if err := checkPinholeRoot(config.PinholeRoot); err != nil {
+			return Config{}, err
+		}
+	}
+
 	if sources == nil {
 		sources = []string{"docker"}
 	}
@@ -353,4 +388,19 @@ func checkRoot(root string) error {
 		return fmt.Errorf("--root must be an http:// URL, such as http://192.168.1.1:5000/rootDesc.xml, got '%s'", root)
 	}
 	return nil
+}
+
+// checkPinholeRoot refuses a root URL that pinholes could not be asked for at:
+// the gateway only opens one over IPv6. No zone, because a container's
+// interfaces have names of their own.
+func checkPinholeRoot(root string) error {
+	parsed, err := url.Parse(root)
+	if err == nil && (parsed.Scheme == "http" || parsed.Scheme == "https") {
+		address, err := netip.ParseAddr(parsed.Hostname())
+		if err == nil && address.Is6() && !address.Is4In6() && address.Zone() == "" && !address.IsLinkLocalUnicast() {
+			return nil
+		}
+	}
+	return fmt.Errorf("--pinhole-root must be an http:// URL with an IPv6 address that is not link-local, "+
+		"such as http://[2001:db8::1]:5000/rootDesc.xml, got '%s'", root)
 }

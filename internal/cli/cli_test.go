@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/netip"
 	"os"
 	"slices"
 	"strings"
@@ -92,6 +93,11 @@ func (w *world) container(args ...string) *Container {
 			w.mu.Unlock()
 			return httpx.HandlerTransport(w.router).RoundTrip(r)
 		}),
+		PinholeTransport: func(source netip.Addr) http.RoundTripper {
+			return httpx.HandlerTransport(w.router.From(source.String()))
+		},
+		BootID:          func(context.Context, string) string { return "" },
+		Interface:       func(netip.Addr) string { return "eth0" },
 		DockerTransport: w.docker.transport(),
 		Discover: func(context.Context) []string {
 			w.mu.Lock()

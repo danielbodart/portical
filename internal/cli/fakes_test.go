@@ -5,13 +5,16 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/netip"
 	"slices"
 	"strings"
 	"sync"
+	"testing/fstest"
 
 	"github.com/danielbodart/gokit/httpx"
 	"github.com/danielbodart/portical/internal/docker"
 	"github.com/danielbodart/portical/internal/fakes"
+	"github.com/danielbodart/portical/internal/pinhole"
 	"github.com/danielbodart/portical/internal/systemd"
 )
 
@@ -42,6 +45,8 @@ func (o *output) String() string {
 // socket, the labels, the helper image - and so it is deliberately small.
 type fakeDocker struct {
 	router *fakes.Gateway
+	// /proc/net inside any container, for the pinhole helper.
+	inside fstest.MapFS
 
 	mu         sync.Mutex
 	containers []any
@@ -175,7 +180,17 @@ func (f *fakeDocker) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h := f.helpers[parts[1]]
 		f.mu.Unlock()
 		var printed bytes.Buffer
-		docker.RunRelay(h.command[1], &printed, httpx.HandlerTransport(f.router.From(h.address)))
+		if h.command[0] == docker.PinholeCommand {
+			docker.RunPinhole(r.Context(), h.command[1], &printed, pinhole.Local{
+				Files:     f.inside,
+				Interface: func(netip.Addr) string { return "eth0" },
+				Transport: func(source netip.Addr) http.RoundTripper {
+					return httpx.HandlerTransport(f.router.From(source.String()))
+				},
+			})
+		} else {
+			docker.RunRelay(h.command[1], &printed, httpx.HandlerTransport(f.router.From(h.address)))
+		}
 		w.Write(printed.Bytes())
 	case len(parts) == 3 && parts[0] == "containers" && parts[2] == "wait":
 		answer(map[string]int{"StatusCode": 0})

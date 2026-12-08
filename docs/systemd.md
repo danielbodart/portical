@@ -52,6 +52,16 @@ port of every `portical.forward` term (not `published`, which is only known at r
 time). Other options: `interval`, `leaseDuration`, `renewWithin`, `steal`,
 `manageAll`, `cleanupOnExit`, `dockerSocket` and `extraArgs`.
 
+For an [IPv6 pinhole](../README.md#ipv6-pinholes), use `portical.pinhole`:
+
+```nix
+systemd.services.minecraft.portical.pinhole = [ "25565/tcp" ];
+```
+
+A term that changes the port, such as `9999:8888`, stops the evaluation. `openFirewall`
+also opens these ports on the host. Set `pinholeRoot` only if Portical cannot find the
+gateway over IPv6.
+
 The rest of this page is for other distributions, and for what the module writes:
 `portical.forward` becomes the unit key described next.
 
@@ -117,6 +127,23 @@ ports are the recommended form:
   starts listening.
 - It needs Linux 5.7 or later, whose socket diagnostics carry the socket's cgroup.
   Nothing has to be installed for it.
+
+## IPv6 pinholes for a unit
+
+The key `X-Portical-Pinhole` opens ports in the gateway's IPv6 firewall while the unit is
+active. Read [IPv6 pinholes](../README.md#ipv6-pinholes) first.
+
+```ini
+[Unit]
+X-Portical-Pinhole=25565/tcp
+```
+
+The key follows the same rules as `X-Portical-Forward` for sections, drop-ins and the
+empty line. A unit can have both keys.
+
+`published` opens the ports that the unit listens on over IPv6. The socket must listen on
+all addresses (`::`) or on a public IPv6 address. If the unit listens on one public
+address only, the pinhole is for that address only.
 
 ## Installing from a release
 

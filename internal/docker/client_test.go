@@ -122,6 +122,8 @@ func TestContainersListsOnlyLabelledContainersWithTheirNetworksDrivers(t *testin
 		ID: "id-nginx", Name: "nginx", Labels: map[string]string{ForwardLabel: "published"},
 		Networks:  []Network{network("lan", "macvlan", "192.168.1.40")},
 		Published: []PublishedPort{port(8888, 80, "tcp")},
+
+		PublishedIPv6: []PublishedIPv6{{HostPort: 8888, Protocol: "tcp"}},
 	}}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("got %+v", got)
@@ -151,7 +153,9 @@ type events struct {
 func listen(t *testing.T, ctx context.Context, docker *fakeDocker) *events {
 	t.Helper()
 	e := &events{got: make(chan Event, 16), ended: make(chan error, 1)}
-	go func() { e.ended <- docker.client().Events(ctx, ForwardLabel, func(event Event) { e.got <- event }) }()
+	go func() {
+		e.ended <- docker.client().Events(ctx, []string{ForwardLabel}, func(event Event) { e.got <- event })
+	}()
 	await.Until(t, "the event stream to open", func() bool { return docker.open() == 1 })
 	return e
 }
@@ -244,7 +248,7 @@ func TestEventsFailsWhenTheStreamCannotBeOpened(t *testing.T) {
 	broken := NewClient(httpx.RoundTripperFunc(func(*http.Request) (*http.Response, error) {
 		return nil, errors.New("dial unix /var/run/docker.sock: connect: no such file or directory")
 	}), nil)
-	err := broken.Events(ctx, ForwardLabel, func(Event) { t.Error("notified") })
+	err := broken.Events(ctx, []string{ForwardLabel}, func(Event) { t.Error("notified") })
 	if err == nil || !strings.Contains(err.Error(), "Docker API /v"+NewestAPI+"/events failed") {
 		t.Errorf("got %v", err)
 	}
@@ -369,7 +373,7 @@ func TestEventsStreamOverAUnixSocket(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(ctx)
 	got, ended := make(chan Event, 1), make(chan error, 1)
-	go func() { ended <- client.Events(ctx, ForwardLabel, func(event Event) { got <- event }) }()
+	go func() { ended <- client.Events(ctx, []string{ForwardLabel}, func(event Event) { got <- event }) }()
 	await.Until(t, "the event stream to open", func() bool { return docker.open() == 1 })
 
 	docker.stop("nginx")

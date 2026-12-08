@@ -6,14 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
+	"strings"
 	"syscall"
+	"time"
 
 	"github.com/danielbodart/gokit/dbusx"
 	sd "github.com/danielbodart/gokit/systemd"
 	"github.com/danielbodart/portical/internal/daemon"
 	"github.com/danielbodart/portical/internal/docker"
+	"github.com/danielbodart/portical/internal/pinhole"
 	"github.com/danielbodart/portical/internal/source"
 	"github.com/danielbodart/portical/internal/systemd"
 	"github.com/danielbodart/portical/internal/upnp"
@@ -56,6 +60,14 @@ func Main(ctx context.Context, c *Container) int {
 		return docker.RunRelay(config.Args[0], c.Stdout, c.Gateway.Transport)
 	}
 
+	if config.Command == docker.PinholeCommand {
+		if len(config.Args) == 0 {
+			c.Log.Error("Error: pinhole needs a job. It is used internally by Portical.")
+			return 2
+		}
+		return docker.RunPinhole(ctx, config.Args[0], c.Stdout, c.Pinholes)
+	}
+
 	if err := run(ctx, c, config); err != nil {
 		c.Log.Error("Error: " + err.Error())
 		return 1
@@ -76,17 +88,6 @@ func run(ctx context.Context, c *Container, config Config) error {
 		c.Log.Log("External address is " + external)
 	}
 
-	if config.Command == "list" {
-		mappings, err := gateway.Mappings(ctx)
-		if err != nil {
-			return err
-		}
-		for _, m := range mappings {
-			fmt.Fprintf(c.Stdout, "%-3s %5d -> %s:%d  %s\n", m.Protocol, m.ExternalPort, m.InternalClient, m.InternalPort, m.Description)
-		}
-		return nil
-	}
-
 	// Which of this host's addresses the gateway can see. Bridge and host
 	// networked containers, and every systemd unit, are forwarded to the
 	// host, so their mappings have to name it, and v1 never had to work it
@@ -95,24 +96,40 @@ func run(ctx context.Context, c *Container, config Config) error {
 	if control, err := url.Parse(gateway.ControlURL); err == nil {
 		options.HostAddress = c.AddressFacing(control.Hostname())
 	}
+
+	if config.Command == "list" {
+		mappings, err := gateway.Mappings(ctx)
+		if err != nil {
+			return err
+		}
+		for _, m := range mappings {
+			fmt.Fprintf(c.Stdout, "%-3s %5d -> %s:%d  %s\n", m.Protocol, m.ExternalPort, m.InternalClient, m.InternalPort, m.Description)
+		}
+		c.Log.Log("Pinholes: " + pinholes(ctx, c, gateway, options.HostAddress))
+		return nil
+	}
 	if options.HostAddress != "" {
 		c.Log.Log(fmt.Sprintf("This host is %s on the LAN", options.HostAddress))
 	}
 
 	var sources []source.Source
 	var asContainer func(owner string) upnp.Gateway
+	var pinholesIn func(ctx context.Context, container string, job pinhole.Job) pinhole.Result
 	for _, name := range config.Sources {
 		switch name {
 		case "docker":
 			c.Log.Log("Talking to Docker at " + config.Socket)
 			client := docker.NewClient(c.Docker(config.Socket), c.Log)
 			sources = append(sources, docker.NewSource(client, docker.Options{
-				Label: config.Label, NetworkLabel: config.NetworkLabel, HostAddress: options.HostAddress,
+				Label: config.Label, PinholeLabel: config.PinholeLabel, NetworkLabel: config.NetworkLabel,
+				HostAddress: options.HostAddress,
 			}))
 			// The same gateway, reached from inside a given container's
 			// network. Used only for a rule pointing at a container's own
 			// address - see docker.ViaContainer.
-			asContainer = docker.AsContainer(client, gateway, helperImage(ctx, c, client, config))
+			image := helperImage(ctx, c, client, config)
+			asContainer = docker.AsContainer(client, gateway, image)
+			pinholesIn = docker.PinholesIn(client, image)
 
 		case "systemd":
 			bus, err := c.Bus(c.Env)
@@ -125,7 +142,7 @@ func run(ctx context.Context, c *Container, config Config) error {
 			address := cmp.Or(c.Env["DBUS_SYSTEM_BUS_ADDRESS"], dbusx.DefaultSystemBus)
 			c.Log.Log(fmt.Sprintf("Talking to systemd over %s, reading %s", address, config.SystemdKey))
 			sources = append(sources, systemd.NewSource(bus, c.Sockets, c.Files, c.Ephemeral, systemd.Options{
-				Key: config.SystemdKey, HostAddress: options.HostAddress,
+				Key: config.SystemdKey, PinholeKey: config.SystemdPinholeKey, HostAddress: options.HostAddress,
 			}))
 		}
 	}
@@ -142,6 +159,23 @@ func run(ctx context.Context, c *Container, config Config) error {
 		Notify:      func(states ...string) error { return c.Notify(c.Env, states...) },
 		Clock:       c.Clock,
 		AsContainer: asContainer,
+		Pinholes: pinhole.NewKeeper(pinhole.KeeperDeps{
+			Describe: func(ctx context.Context) (upnp.Description, error) {
+				return upnp.Describe(ctx, c.Gateway, gateway.Location)
+			},
+			Uptime:      gateway.Uptime,
+			Boot:        func(ctx context.Context) string { return c.BootID(ctx, gateway.Location) },
+			Addresses:   func() ([]netip.Addr, error) { return c.Pinholes.Addresses(options.HostAddress) },
+			Host:        c.Pinholes.Run,
+			Container:   pinholesIn,
+			Root:        gateway.Location,
+			Override:    config.PinholeRoot,
+			HostAddress: options.HostAddress,
+			Lease:       options.LeaseDuration,
+			DryRun:      options.DryRun,
+			Log:         c.Log,
+			Clock:       c.Clock,
+		}),
 	})
 
 	if options.DryRun {
@@ -162,6 +196,41 @@ func run(ctx context.Context, c *Container, config Config) error {
 		return portical.Cleanup(context.WithoutCancel(ctx))
 	}
 	return nil
+}
+
+// pinholes is what `list` can say about pinholes: whether this host could have
+// one. There is no action that lists them.
+func pinholes(ctx context.Context, c *Container, gateway *upnp.Client, hostAddress string) string {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	found, err := upnp.Describe(ctx, c.Gateway, gateway.Location)
+	if err != nil {
+		return "not available - " + err.Error()
+	}
+	if found.Firewall == "" {
+		return "not available - " + pinhole.NoService
+	}
+	enabled, allowed, err := upnp.NewFirewall(c.Gateway, found.Firewall).Status(ctx)
+	switch {
+	case err != nil:
+		return "not available - " + err.Error()
+	case !enabled:
+		return "not available - the gateway's IPv6 firewall is off"
+	case !allowed:
+		return "not available - the gateway does not allow them"
+	}
+	addresses, err := c.Pinholes.Addresses(hostAddress)
+	if err != nil {
+		return "not available - " + err.Error()
+	}
+	if len(addresses) == 0 {
+		return "the gateway allows them, but this host has no stable public IPv6 address"
+	}
+	var names []string
+	for _, address := range addresses {
+		names = append(names, address.String())
+	}
+	return "the gateway allows them, for " + strings.Join(names, " and ") + ". UPnP cannot list them"
 }
 
 // connect finds the gateway, by root URL if we were given one and by SSDP if

@@ -264,7 +264,7 @@ func (f *fakeDocker) list(w http.ResponseWriter, r *http.Request) {
 		}
 		networks := map[string]any{}
 		for _, network := range container.Networks {
-			networks[network.Name] = map[string]string{"IPAddress": network.IPAddress}
+			networks[network.Name] = map[string]string{"IPAddress": network.IPAddress, "GlobalIPv6Address": network.IPv6Address, "EndpointID": network.EndpointID}
 		}
 		ports := []map[string]any{}
 		for _, port := range container.Published {

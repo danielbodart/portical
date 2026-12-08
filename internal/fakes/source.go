@@ -76,6 +76,10 @@ func (s *Source) Desired(ctx context.Context) (source.Desired, error) {
 	return source.Desired{
 		Forwards: append(s.desired.Forwards[:0:0], s.desired.Forwards...),
 		Warnings: append(s.desired.Warnings[:0:0], s.desired.Warnings...),
+		Pinholes: append(s.desired.Pinholes[:0:0], s.desired.Pinholes...),
+		Errors:   append(s.desired.Errors[:0:0], s.desired.Errors...),
+
+		PinholesUnknown: s.desired.PinholesUnknown,
 	}, nil
 }
 

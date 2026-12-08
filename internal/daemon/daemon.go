@@ -22,6 +22,7 @@ import (
 	"github.com/danielbodart/gokit/logx"
 	sd "github.com/danielbodart/gokit/systemd"
 	"github.com/danielbodart/portical/internal/model"
+	"github.com/danielbodart/portical/internal/pinhole"
 	"github.com/danielbodart/portical/internal/reconcile"
 	"github.com/danielbodart/portical/internal/source"
 	"github.com/danielbodart/portical/internal/upnp"
@@ -83,6 +84,15 @@ type Deps struct {
 	// Only used for a forward whose target is the container's own address -
 	// see gatewayFor. Nil asks for everything from the host.
 	AsContainer func(owner string) upnp.Gateway
+	// Opens ports through the gateway's IPv6 firewall. Nil opens none.
+	Pinholes Pinholes
+}
+
+// Pinholes is a pinhole.Keeper, as the daemon sees it: something that is told
+// what is wanted on every pass, and whose trouble is its own.
+type Pinholes interface {
+	Pass(ctx context.Context, desired source.Desired) pinhole.Tally
+	Cleanup(ctx context.Context)
 }
 
 // Daemon brings the gateway into line with a source, once or continuously.
@@ -94,6 +104,7 @@ type Daemon struct {
 	notify      func(states ...string) error
 	clock       clock.Clock
 	asContainer func(owner string) upnp.Gateway
+	pinholes    Pinholes
 
 	// One pass at a time, whoever asks for it.
 	mu sync.Mutex
@@ -105,13 +116,18 @@ type Daemon struct {
 	// address.
 	written     map[string]bool
 	lastSummary string
-	lastStatus  string
+	// The same, for pinholes.
+	lastPinholes string
+	lastStatus   string
 	// What the pass in flight has done, for its status.
 	tally tally
 }
 
 // tally is what one pass did, for the status it leaves behind.
-type tally struct{ forwarded, conflicts, failed int }
+type tally struct {
+	forwarded, conflicts, failed int
+	pinholes                     pinhole.Tally
+}
 
 // New is a daemon over deps.
 func New(deps Deps) *Daemon {
@@ -132,6 +148,7 @@ func New(deps Deps) *Daemon {
 		notify:      deps.Notify,
 		clock:       deps.Clock,
 		asContainer: deps.AsContainer,
+		pinholes:    deps.Pinholes,
 		written:     map[string]bool{},
 	}
 }
@@ -142,7 +159,14 @@ func New(deps Deps) *Daemon {
 // derived from absence, so reconciling against a list we failed to fetch
 // would read as "everything stopped" and tear down every live mapping. A rule
 // the gateway refuses is not a failure of the pass - see attempt.
-func (d *Daemon) Once(ctx context.Context) ([]reconcile.Action, error) {
+func (d *Daemon) Once(ctx context.Context) ([]reconcile.Action, error) { return d.pass(ctx, ctx) }
+
+// pass is Once, with a context of their own for the pinholes.
+//
+// Forwards come first and are finished before a pinhole is thought of, and
+// neither's trouble is the other's: a host whose IPv6 has gone must forward
+// over IPv4 exactly as it did before there were pinholes.
+func (d *Daemon) pass(ctx, pinholes context.Context) ([]reconcile.Action, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.tally = tally{}
@@ -155,6 +179,21 @@ func (d *Daemon) Once(ctx context.Context) ([]reconcile.Action, error) {
 		d.log.Log("Warning: " + warning)
 	}
 
+	actions, err := d.forward(ctx, desired)
+	if d.pinholes != nil {
+		d.tally.pinholes = d.pinholes.Pass(pinholes, desired)
+		if summary := summarisePinholes(d.tally.pinholes); summary != d.lastPinholes {
+			if summary != "" {
+				d.log.Log(summary)
+			}
+			d.lastPinholes = summary
+		}
+	}
+	return actions, err
+}
+
+// forward brings the gateway's port mappings into line.
+func (d *Daemon) forward(ctx context.Context, desired source.Desired) ([]reconcile.Action, error) {
 	mappings, err := d.gateway.Mappings(ctx)
 	if err != nil {
 		return nil, err
@@ -168,13 +207,16 @@ func (d *Daemon) Once(ctx context.Context) ([]reconcile.Action, error) {
 	// Reported only when it changes, so a daemon reconciling every 15 seconds
 	// says something the first time and then stays quiet until it has news.
 	if summary := summarise(actions); summary != d.lastSummary {
-		d.log.Log(summary)
+		// Having no forwards is not news on a host that only has pinholes.
+		if len(actions) > 0 || len(desired.Pinholes) == 0 {
+			d.log.Log(summary)
+		}
 		d.lastSummary = summary
 	}
 	return actions, nil
 }
 
-// Cleanup removes every mapping we own.
+// Cleanup removes every mapping we own, and closes our pinholes.
 //
 // Only run when asked. A restarting Portical should not take down the
 // forwards it is about to put straight back, so leaving them in place is the
@@ -182,6 +224,12 @@ func (d *Daemon) Once(ctx context.Context) ([]reconcile.Action, error) {
 func (d *Daemon) Cleanup(ctx context.Context) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+
+	// Last, whatever became of the mappings, and briefly: whoever is stopping
+	// us will not wait for long.
+	if d.pinholes != nil {
+		defer d.pinholes.Cleanup(ctx)
+	}
 
 	d.log.Log("Removing Portical's mappings before exit...")
 	mappings, err := d.gateway.Mappings(ctx)
@@ -387,10 +435,12 @@ func relayHint(err error) string {
 // rule removed and not yet put back.
 func (d *Daemon) Run(ctx context.Context) {
 	// Passes outlive ctx, for the reason above. Each request they make is
-	// still bounded by the client's own timeout.
+	// still bounded by the client's own timeout. Pinholes do not: asking for
+	// one again is harmless, so there is nothing to leave half done, and a
+	// slow IPv6 path must not use up the time there is to stop in.
 	passes := context.WithoutCancel(ctx)
 	pass := func() {
-		_, err := d.Once(passes)
+		_, err := d.pass(passes, ctx)
 		if err != nil {
 			// A pass that fails is not fatal: Docker may be restarting, or the
 			// router may be briefly unreachable. The next one tries again.
@@ -497,11 +547,14 @@ func status(t tally, failed error) string {
 		return "Error: " + failed.Error()
 	}
 	text := plural(t.forwarded, "forward")
+	if t.pinholes != (pinhole.Tally{}) {
+		text += ", " + plural(t.pinholes.Open, "pinhole")
+	}
 	if t.conflicts > 0 {
 		text += fmt.Sprintf(", %d in conflict", t.conflicts)
 	}
-	if t.failed > 0 {
-		text += fmt.Sprintf(", %d failed", t.failed)
+	if failed := t.failed + t.pinholes.Failed; failed > 0 {
+		text += fmt.Sprintf(", %d failed", failed)
 	}
 	return text
 }
@@ -560,4 +613,17 @@ func summarise(actions []reconcile.Action) string {
 		}
 	}
 	return strings.Join(append(changes, fmt.Sprintf("%d already correct", correct)), ", ")
+}
+
+// summarisePinholes is one line saying how the pinholes stand, or "" when
+// there are none to speak of.
+func summarisePinholes(t pinhole.Tally) string {
+	if t == (pinhole.Tally{}) {
+		return ""
+	}
+	text := plural(t.Open, "pinhole") + " open"
+	if t.Failed > 0 {
+		text += fmt.Sprintf(", %d failed", t.Failed)
+	}
+	return text
 }

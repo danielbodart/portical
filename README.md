@@ -53,6 +53,49 @@ The label and the unit key take the same rules, in the format
 
 A rule that cannot be parsed is reported and skipped, rather than half-understood.
 
+### IPv6 pinholes
+
+A forward is for IPv4. With IPv6, each host has a public address, and the gateway's
+firewall blocks traffic from the internet. A *pinhole* is a rule that lets traffic
+through that firewall to one address and one port.
+
+To open a pinhole, use a separate label or key. A forward never opens a pinhole.
+
+- On a container: `portical.upnp.pinhole=8443/tcp`
+- On a systemd unit: `X-Portical-Pinhole=8443/tcp`
+
+The value uses the same rules as a forward, with one difference. A pinhole cannot
+change the port. Thus `9999:8888` is an error, and Portical opens nothing for that term.
+
+`published` opens the ports that the service makes available over IPv6.
+
+Before you start, make sure that:
+
+- The gateway supports UPnP `WANIPv6FirewallControl:1`.
+- The host has a stable public IPv6 address. Portical does not use temporary
+  (privacy) addresses.
+- The port is 1024 or higher. miniupnpd, which OpenWrt uses, refuses lower ports.
+  For ports 80 and 443, add a static rule on the gateway.
+- The firewall of the host permits the port over IPv6.
+
+On OpenWrt, pinholes are off by default. Set these options, and then restart miniupnpd:
+
+```shell
+uci set upnpd.config.igdv1='0'
+uci set upnpd.config.ipv6_disable='0'
+uci commit upnpd
+/etc/init.d/miniupnpd restart
+```
+
+Use `list` to see if the gateway allows pinholes.
+
+Portical opens the pinhole on each stable public address of the host. It closes the
+pinhole when the service stops. It opens the pinhole again when the gateway restarts
+or the address changes.
+
+A pinhole always has a lease. The default is 24 hours, which is the maximum. Portical
+renews each pinhole every 30 minutes.
+
 ### Commands
 
 - `run` (default): reconcile continuously. Reacts to containers and units starting and stopping, and re-checks on an interval to renew leases and correct drift.
@@ -72,18 +115,22 @@ things, and neither was complete on its own - see [What changed in v2](#what-cha
 | `--systemd-key KEY` | Unit file key to read (default `X-Portical-Forward`). |
 | `-l`, `--label LABEL` | Container label to read (default `portical.upnp.forward`). |
 | `--network-label LABEL` | Label naming which network to forward to (default `portical.upnp.network`). |
-| `--lease SECONDS` | Lease to request; `0` never expires (default `0`). |
-| `--renew-within SECONDS` | Renew a mapping expiring within this (default `43200`). |
+| `--pinhole-label LABEL` | Container label to read pinholes from (default `portical.upnp.pinhole`). |
+| `--systemd-pinhole-key KEY` | Unit file key to read pinholes from (default `X-Portical-Pinhole`). |
+| `--pinhole-root URL` | UPnP root description URL over IPv6, for pinholes. Portical finds it from the IPv6 default route. Set it only if that fails. The address must not be link-local. |
+| `--lease SECONDS` | Lease to request; `0` never expires, or is 24 hours for a pinhole (default `0`). |
+| `--renew-within SECONDS` | Renew a mapping expiring within this (default `43200`). Not used for pinholes. |
 | `--docker-socket PATH` | Docker socket (default `/var/run/docker.sock`). |
 | `-n`, `--dry-run` | Report what would change without changing it. |
 | `-f`, `--force` | Rewrite every rule even if it already looks correct. |
 | `--steal` | Take over an external port another tool already forwards. |
 | `--manage-all` | Manage every Portical rule regardless of where it points. Only safe with one Portical on the network. |
 | `--helper-image IMG` | Portical's own image, used to reach the gateway from inside a macvlan container. Detected automatically. |
-| `--cleanup-on-exit` | Remove Portical's mappings on shutdown. |
+| `--cleanup-on-exit` | Remove Portical's mappings and pinholes on shutdown. |
 | `--version` | Show the version and exit. |
 
 Environment variables: `PORTICAL_UPNP_ROOT_URL` (same as `--root`),
+`PORTICAL_PINHOLE_ROOT_URL` (same as `--pinhole-root`),
 `PORTICAL_POLL_INTERVAL` (same as `--duration`), `PORTICAL_SOURCES` (same as
 `--source`) and `PORTICAL_SYSTEMD_KEY` (same as `--systemd-key`). The systemd
 source finds the system bus at `DBUS_SYSTEM_BUS_ADDRESS`, as any D-Bus client does.
@@ -290,7 +337,7 @@ Portical that is restarting should not take down the services it is about to
 forward again. Pass `--cleanup-on-exit` to remove them instead.
 
 `SIGKILL` cannot be caught by any process, so nothing runs on it. Nothing needs
-to: Portical keeps no state of its own and works out what to do by comparing
+to: Portical keeps nothing on disk and works out what to do by comparing
 containers and units against the gateway on the next start.
 
 ## Limits worth knowing
@@ -305,6 +352,17 @@ means running it natively - see
 Each setup has limits of its own:
 [macvlan containers](https://github.com/danielbodart/portical/blob/master/docs/docker.md#limits-worth-knowing)
 and [`published` on a unit](https://github.com/danielbodart/portical/blob/master/docs/systemd.md#published-for-a-unit).
+
+**UPnP cannot list pinholes.** Portical keeps a record of them in memory only. This has
+these effects:
+
+- If a service stops while Portical does not run, its pinhole stays open until the
+  lease ends. This takes a maximum of 24 hours.
+- `update` opens pinholes, but it cannot close them.
+- If the gateway or its UPnP service restarts, Portical opens the pinholes again at the
+  next pass. The default is 15 seconds.
+- If the gateway reloads only its firewall, the pinholes can disappear without a message.
+  Portical then opens them again in a maximum of 30 minutes.
 
 **Discovery is a fallback, not the happy path.** Anything can answer an SSDP
 search, including devices that claim to be an internet gateway and forward no

@@ -24,6 +24,17 @@ import (
 type Desired struct {
 	Forwards []model.DesiredForward
 	Warnings []string
+
+	// Ports to open through the gateway's IPv6 firewall.
+	Pinholes []model.DesiredPinhole
+	// What is wrong with a pinhole declaration, in the form Warnings take. An
+	// error rather than a warning, because the port that was asked for is not
+	// opened.
+	Errors []string
+	// Why Pinholes could not be worked out, when the forwards could: no
+	// pinhole is to be opened or closed on the strength of this answer. It
+	// keeps trouble that only concerns pinholes from failing the whole pass.
+	PinholesUnknown error
 }
 
 // Event is something that happened which may have changed what a source
@@ -108,6 +119,10 @@ func (sources combined) Desired(ctx context.Context) (Desired, error) {
 	claimed := map[string]model.DesiredForward{}
 	for _, answer := range answers {
 		desired.Warnings = append(desired.Warnings, answer.Warnings...)
+		// Two owners of one pinhole share it, so there is no slot to contest.
+		desired.Pinholes = append(desired.Pinholes, answer.Pinholes...)
+		desired.Errors = append(desired.Errors, answer.Errors...)
+		desired.PinholesUnknown = errors.Join(desired.PinholesUnknown, answer.PinholesUnknown)
 		// Claims are recorded per source, after it has been read, so that a
 		// source's own forwards never count as a clash with each other - two
 		// containers on one port is the reconcile's business, as it was

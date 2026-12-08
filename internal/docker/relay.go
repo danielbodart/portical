@@ -113,9 +113,14 @@ func RunRelay(payload string, stdout io.Writer, transport http.RoundTripper) int
 		// not starting.
 		result = RelayedResponse{Status: relayFailed, Body: "relay failed: " + err.Error()}
 	}
+	frame(stdout, result)
+	return 0
+}
+
+// frame writes a helper's result between markers, for unframe to find.
+func frame(stdout io.Writer, result any) {
 	data, _ := json.Marshal(result)
 	fmt.Fprintf(stdout, "%s%s%s", relayStart, data, relayEnd)
-	return 0
 }
 
 func relay(payload string, transport http.RoundTripper) (RelayedResponse, error) {
@@ -149,6 +154,12 @@ func relay(payload string, transport http.RoundTripper) (RelayedResponse, error)
 // ParseRelayOutput recovers the result from whatever else the container
 // printed.
 func ParseRelayOutput(output string) (RelayedResponse, error) {
+	var response RelayedResponse
+	err := unframe(output, &response)
+	return response, err
+}
+
+func unframe(output string, into any) error {
 	start := strings.Index(output, relayStart)
 	end := -1
 	if start >= 0 {
@@ -157,11 +168,10 @@ func ParseRelayOutput(output string) (RelayedResponse, error) {
 		}
 	}
 	if end < 0 {
-		return RelayedResponse{}, fmt.Errorf("relay produced no usable result: %s", clip(output))
+		return fmt.Errorf("relay produced no usable result: %s", clip(output))
 	}
-	var response RelayedResponse
-	if err := json.Unmarshal([]byte(output[start+len(relayStart):end]), &response); err != nil {
-		return RelayedResponse{}, fmt.Errorf("relay produced no usable result: %w", err)
+	if err := json.Unmarshal([]byte(output[start+len(relayStart):end]), into); err != nil {
+		return fmt.Errorf("relay produced no usable result: %w", err)
 	}
-	return response, nil
+	return nil
 }

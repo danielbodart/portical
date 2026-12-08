@@ -90,6 +90,15 @@ var explanations = map[int]string{
 	402: "the gateway rejected the arguments",
 	501: "the gateway refused the action",
 	606: "UPnP is enabled but not authorised for this client",
+	701: "the gateway has no room for another pinhole",
+	702: "the gateway's IPv6 firewall is off, so there is nothing to open",
+	703: "the gateway does not allow pinholes",
+	704: "no such pinhole",
+	705: "the gateway does not open pinholes for that protocol",
+	706: "the gateway requires a specific internal port",
+	707: "the gateway requires a specific protocol",
+	708: "the gateway requires a specific internal address",
+	709: "no traffic has used that pinhole",
 	713: "no mapping at that index",
 	714: "no such mapping",
 	715: "the gateway requires a specific source address",
@@ -123,7 +132,9 @@ var Services = []string{
 
 // Client is a gateway reached over HTTP.
 type Client struct {
-	http        *http.Client
+	http *http.Client
+	// Where the device description is, when At read one.
+	Location    string
 	ControlURL  string
 	ServiceType string
 }
@@ -145,38 +156,51 @@ func At(ctx context.Context, client *http.Client, rootDescriptionURL string) (*C
 		return nil, err
 	}
 
-	// URLBase is optional, and routers that omit it expect control URLs to be
-	// resolved against wherever the description was fetched from.
-	base := rootDescriptionURL
-	if found, ok := xml.Text(description, "URLBase"); ok && strings.TrimSpace(found) != "" {
-		base = strings.TrimSpace(found)
-	}
-	baseURL, err := url.Parse(base)
-	if err != nil {
-		return nil, fmt.Errorf("%s: unreadable URLBase %q: %w", rootDescriptionURL, base, err)
-	}
-
-	services := xml.Elements(description, "service")
 	for _, wanted := range Services {
-		for _, service := range services {
-			if found, _ := xml.Text(service, "serviceType"); strings.TrimSpace(found) != wanted {
-				continue
-			}
-			control, _ := xml.Text(service, "controlURL")
-			control = strings.TrimSpace(control)
-			if control == "" {
-				continue
-			}
-			controlURL, err := url.Parse(control)
-			if err != nil {
-				continue
-			}
-			return New(client, baseURL.ResolveReference(controlURL).String(), wanted), nil
+		control, err := controlURL(description, rootDescriptionURL, wanted)
+		if err != nil {
+			return nil, err
+		}
+		if control != nil {
+			gateway := New(client, control.String(), wanted)
+			gateway.Location = rootDescriptionURL
+			return gateway, nil
 		}
 	}
 
 	return nil, fmt.Errorf("%s is a UPnP device but offers no port forwarding service (looked for %s)",
 		rootDescriptionURL, strings.Join(Services, ", "))
+}
+
+// controlURL is where a service of the wanted type takes its actions, or nil
+// when the description, read from location, offers none.
+func controlURL(description, location, wanted string) (*url.URL, error) {
+	// URLBase is optional, and routers that omit it expect control URLs to be
+	// resolved against wherever the description was fetched from.
+	base := location
+	if found, ok := xml.Text(description, "URLBase"); ok && strings.TrimSpace(found) != "" {
+		base = strings.TrimSpace(found)
+	}
+	baseURL, err := url.Parse(base)
+	if err != nil {
+		return nil, fmt.Errorf("%s: unreadable URLBase %q: %w", location, base, err)
+	}
+	for _, service := range xml.Elements(description, "service") {
+		if found, _ := xml.Text(service, "serviceType"); strings.TrimSpace(found) != wanted {
+			continue
+		}
+		control, _ := xml.Text(service, "controlURL")
+		control = strings.TrimSpace(control)
+		if control == "" {
+			continue
+		}
+		controlURL, err := url.Parse(control)
+		if err != nil {
+			continue
+		}
+		return baseURL.ResolveReference(controlURL), nil
+	}
+	return nil, nil
 }
 
 func fetch(ctx context.Context, client *http.Client, location string) (string, error) {
@@ -293,6 +317,21 @@ func (c *Client) ExternalAddress(ctx context.Context) (string, error) {
 		return "", nil
 	}
 	return address, nil
+}
+
+// Uptime is how long the gateway says its connection has been up. It going
+// backwards is how a restart shows.
+func (c *Client) Uptime(ctx context.Context) (time.Duration, error) {
+	response, err := c.call(ctx, "GetStatusInfo")
+	if err != nil {
+		return 0, err
+	}
+	text, _ := xml.Text(response, "NewUptime")
+	seconds, err := strconv.ParseUint(strings.TrimSpace(text), 10, 32)
+	if err != nil {
+		return 0, fmt.Errorf("GetStatusInfo gave an unreadable uptime %q", text)
+	}
+	return time.Duration(seconds) * time.Second, nil
 }
 
 type argument struct{ name, value string }

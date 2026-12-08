@@ -1,4 +1,5 @@
-# services.portical, and `portical.forward` on every systemd service.
+# services.portical, and `portical.forward` and `portical.pinhole` on every
+# systemd service.
 #
 # Takes the flake's own packages, so a configuration that imports
 # nixosModules.default from a release tag runs that release by default.
@@ -41,7 +42,13 @@ let
         let
           match = builtins.match "([0-9]+)(:([0-9]+))?.*" value;
         in
-        if match == null then [ ] else [ (builtins.elemAt match 0) (builtins.elemAt match 2) ];
+        if match == null then
+          [ ]
+        else
+          [
+            (builtins.elemAt match 0)
+            (builtins.elemAt match 2)
+          ];
       inRange =
         value:
         lib.all (port: port >= 1 && port <= 65535) (
@@ -51,6 +58,20 @@ let
     types.addCheck syntax inRange
     // {
       description = "${syntax.description}, with ports from 1 to 65535";
+    };
+
+  # A pinhole only lets traffic through, so it cannot change the port.
+  pinholeTerm =
+    types.addCheck term (
+      value:
+      let
+        match = builtins.match "([0-9]+):([0-9]+).*" value;
+      in
+      match == null
+      || lib.toIntBase10 (builtins.elemAt match 0) == lib.toIntBase10 (builtins.elemAt match 1)
+    )
+    // {
+      description = "${term.description}, that does not change the port";
     };
 
   # The ports a term opens on this host: the internal port, for each protocol
@@ -79,7 +100,9 @@ let
       );
 
   ports = concatLists (
-    mapAttrsToList (_: service: concatMap opened service.portical.forward) config.systemd.services
+    mapAttrsToList (
+      _: service: concatMap opened (service.portical.forward ++ service.portical.pinhole)
+    ) config.systemd.services
   );
   portsFor = protocol: unique (map (p: p.port) (filter (p: p.protocol == protocol) ports));
 in
@@ -113,6 +136,17 @@ in
       '';
     };
 
+    pinholeRoot = mkOption {
+      type = types.nullOr types.str;
+      default = null;
+      example = "http://[2001:db8::1]:5000/rootDesc.xml";
+      description = ''
+        The gateway's UPnP root description URL over IPv6, for pinholes. When
+        null, Portical finds it from the IPv6 default route. Set this only if
+        that fails. The address must not be link-local.
+      '';
+    };
+
     sources = mkOption {
       type = types.nonEmptyListOf (
         types.enum [
@@ -141,7 +175,7 @@ in
     leaseDuration = mkOption {
       type = types.ints.unsigned;
       default = 0;
-      description = "Lease to request, in seconds. 0 never expires.";
+      description = "Lease to request, in seconds. 0 never expires, or is 24 hours for a pinhole.";
     };
 
     renewWithin = mkOption {
@@ -168,7 +202,7 @@ in
     cleanupOnExit = mkOption {
       type = types.bool;
       default = false;
-      description = "Remove Portical's mappings when the service stops.";
+      description = "Remove Portical's mappings and pinholes when the service stops.";
     };
 
     dockerSocket = mkOption {
@@ -181,8 +215,8 @@ in
       type = types.bool;
       default = false;
       description = ''
-        Open the internal port of every service's `portical.forward` in
-        networking.firewall. `published` opens nothing, since what a unit
+        Open the internal port of every service's `portical.forward` and
+        `portical.pinhole` in networking.firewall. `published` opens nothing, since what a unit
         listens on is only known once it runs.
       '';
     };
@@ -219,9 +253,22 @@ in
             '';
           };
 
-          config = mkIf (config.portical.forward != [ ]) {
-            unitConfig."X-Portical-Forward" = config.portical.forward;
+          options.portical.pinhole = mkOption {
+            type = types.listOf pinholeTerm;
+            default = [ ];
+            example = [ "25565/tcp" ];
+            description = ''
+              Ports for Portical to open in the gateway's IPv6 firewall while
+              this service is active: `port[/protocol]`, or `published` for
+              whatever the service listens on over IPv6. Rendered as
+              `X-Portical-Pinhole=` lines in its [Unit] section.
+            '';
           };
+
+          config.unitConfig = lib.mkMerge [
+            (mkIf (config.portical.forward != [ ]) { "X-Portical-Forward" = config.portical.forward; })
+            (mkIf (config.portical.pinhole != [ ]) { "X-Portical-Pinhole" = config.portical.pinhole; })
+          ];
         }
       )
     );
@@ -251,7 +298,10 @@ in
       documentation = [ "https://github.com/danielbodart/portical" ];
       wantedBy = [ "multi-user.target" ];
       wants = [ "network-online.target" ];
-      after = [ "network-online.target" ] ++ optional (builtins.elem "docker" cfg.sources) "docker.service";
+      after = [
+        "network-online.target"
+      ]
+      ++ optional (builtins.elem "docker" cfg.sources) "docker.service";
 
       serviceConfig = {
         # Portical says READY=1 once its first pass is done and it is
@@ -280,6 +330,10 @@ in
           ++ optionals (cfg.root != null) [
             "--root"
             cfg.root
+          ]
+          ++ optionals (cfg.pinholeRoot != null) [
+            "--pinhole-root"
+            cfg.pinholeRoot
           ]
           ++ optionals (builtins.elem "docker" cfg.sources) [
             "--docker-socket"
