@@ -1,10 +1,10 @@
 {
   description = "UPnP port forwarding for Docker containers and systemd units";
 
-  # The release nix-config builds every host from. The package needs little
-  # from it (a derivation that installs one file); the module check and the
-  # VM test need the rest.
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  # nixos-unstable, which nix-config builds every host from. The package
+  # needs little from it (a derivation that installs one file); the module
+  # check and the VM test need the rest.
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
   outputs =
     { self, nixpkgs }:

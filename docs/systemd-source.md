@@ -382,7 +382,7 @@ units", and "Watching for container changes" became "Watching for changes".
 
 ### Flake
 
-`flake.nix` with `nixpkgs` (nixos-26.05) as its only input. The pieces are in
+`flake.nix` with `nixpkgs` (nixos-unstable) as its only input. The pieces are in
 `nix/`: `module.nix`, `module-check.nix` and `vm-test.nix`.
 
 - `packages.<system>.default` (and `.portical`) - since 2026-11-15, not a
@@ -575,7 +575,7 @@ knowing" about one Portical per host.
 3. **Go comes from nixos-unstable**, as `buildGo127Module`. The lock is pinned
    to the same unstable revision as the development host's system.
    (Superseded: the flake now installs the release's binary, built by mise's
-   Go, and follows nixos-26.05.)
+   Go, and follows nixos-unstable.)
 4. **`%i` is not expanded.** A term containing it is reported as unrecognised.
    Still small to add later.
 5. **`DesiredForward.Owner`** is the owner's name for logs and the

@@ -10,7 +10,7 @@
 #
 # Sunday 21:23 UTC is the window every one of danielbodart's repos shares, two
 # hours before nix-config takes its own inputs at 23:23 on the same
-# nixos-26.05. Its Portical is a release's binary, pinned by tag (flake.nix),
+# nixos-unstable. Its Portical is a release's binary, pinned by tag (flake.nix),
 # so nothing here is built for it.
 #
 # The changes are committed straight to the default branch, no pull request,
