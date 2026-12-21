@@ -1,0 +1,17 @@
+{
+  "version": "2.114.13",
+  "assets": {
+    "x86_64-linux": {
+      "url": "https://github.com/danielbodart/portical/releases/download/v2.114.13/portical-linux-x64",
+      "hash": "sha256-TKkwUcV7j9rok3wxpCOJfqRbz3Te1WAVPzumlNjTrAM="
+    },
+    "aarch64-linux": {
+      "url": "https://github.com/danielbodart/portical/releases/download/v2.114.13/portical-linux-arm64",
+      "hash": "sha256-PejTmXYfPl9cgO+KUzdbeFPApdjgYcjVepDy0CKjLxo="
+    },
+    "armv7l-linux": {
+      "url": "https://github.com/danielbodart/portical/releases/download/v2.114.13/portical-linux-armv7",
+      "hash": "sha256-feOTPsW2Mj/N5EnQlZwAEfNWqbJR6Uwn0qvavRs38TE="
+    }
+  }
+}
